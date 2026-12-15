@@ -1176,3 +1176,61 @@ GSF_PushedData = {
     },
 }
 ```
+
+## Données poussées : `raid_rosters` (`GET /api/v1/bridge/pushed-data`, bridges **collecteurs** seulement, contrat 2026-12-15)
+
+Rosters de raid en cours (site = source de vérité), pour la page « Mes raids » de l'addon : l'addon d'un officier les
+diffuse en jeu en liste partagée en lecture seule ; chaque joueur ne voit que les rosters où l'un de ses persos est
+titulaire ou au banc. Absent pour un bridge membre simple. Toujours présent pour un collecteur (liste vide = plus aucun
+roster en cours, l'addon efface les siens). Fait partie du hash `version`.
+
+```json
+"raid_rosters": {
+  "stamp": 1797300000,
+  "rosters": [
+    {
+      "id": 12,
+      "name": "Onyxia du jeudi",
+      "raid": "Le repaire d'Onyxia",
+      "size": 40,
+      "style": "chill",
+      "status": "open",
+      "leader": "Dylow Freezy",
+      "slots": [{ "day": 4, "start": "21:00", "end": "23:30" }],
+      "roles": { "tanks": [2, 4], "healers": [5, 10], "dps": [20, 26] },
+      "members": [{ "name": "Soi Gnelle", "status": "titular", "role": "healer" }]
+    }
+  ]
+}
+```
+
+- `stamp` : cachet Unix (secondes) tiré du contenu : il avance d'au moins une seconde dès que la liste poussée change,
+  quelle qu'en soit la cause (place retirée ou quittée, perso renommé ou supprimé, raid renommé, roster dissous...), et
+  reste le même tant qu'elle ne change pas (0 tant qu'aucune liste n'a jamais été calculée et qu'elle est vide).
+  Dissoudre le dernier roster envoie donc une liste vide avec un `stamp` plus récent, que l'addon applique. L'addon
+  n'applique qu'un `stamp` strictement plus grand que le sien ; deux officiers reçoivent le même `stamp` pour la même liste.
+- `rosters` : 40 au plus, rosters `open` ou `full` (jamais `dissolved`), triés par `id`.
+- `name` ≤ 80 octets, `raid` ≤ 60, `leader` ≤ 64 ou `null`, `members[].name` ≤ 64 (nom du perso tel qu'en jeu, prénom
+  et nom Forever) : sans `|` ni caractère de contrôle.
+- `style` : `tryhard`, `chill`, `decouverte` ou `null`. `status` : `open` ou `full`.
+- `slots` : 14 au plus, `day` 1 (lundi) à 7 (dimanche), `start`/`end` `HH:MM` heure de Paris (fin avant début = le
+  lendemain).
+- `roles` : `[pourvus, requis]` de titulaires par rôle, entiers 0 à 80.
+- `members` : 80 au plus, titulaires puis banc ; `status` `titular` ou `bench`, `role` `tank`, `healer` ou `dps`.
+
+Bridge → addon (`GuildSelfForever_Data`), clé Lua `raidRosters` (écrite dès que le site envoie la clé, même vide) :
+
+```lua
+raidRosters = {
+  stamp = 1797300000,
+  rosters = {
+    { id = 12, name = "Onyxia du jeudi", raid = "Le repaire d'Onyxia", size = 40, style = "chill", status = "open",
+      leader = "Dylow Freezy",
+      slots = { { day = 4, start = "21:00", ["end"] = "23:30" } },
+      tanks = 2, tanksMax = 4, healers = 5, healersMax = 10, dps = 20, dpsMax = 26,
+      members = { { name = "Soi Gnelle", status = "titular", role = "healer" } } },
+  },
+}
+```
+
+Chaque roster ou membre invalide est ignoré seul (avertissement), jamais le reste du fichier ; mêmes plafonds.

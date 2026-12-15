@@ -48,6 +48,14 @@
 //!         allowed = { { name = "Nom", bt = "32 hex", acct = "16 hex", reason = "inactivity", since = 1800000000 }, ... },
 //!         validated = { { name = "Nom", at = 1800100000 }, ... },
 //!     },
+//!     raidRosters = { -- rosters de raid en cours (contrat 2026-12-15), collecteurs seulement, absente sans envoi du site
+//!         stamp = 1797300000,
+//!         rosters = { { id = 12, name = "Onyxia du jeudi", raid = "Le repaire d'Onyxia", size = 40,
+//!                       style = "chill", status = "open", leader = "Dylow Freezy",
+//!                       slots = { { day = 4, start = "21:00", ["end"] = "23:30" } },
+//!                       tanks = 2, tanksMax = 4, healers = 5, healersMax = 10, dps = 20, dpsMax = 26,
+//!                       members = { { name = "Soi Gnelle", status = "titular", role = "healer" } } }, ... },
+//!     },
 //! }
 //! ```
 //!
@@ -103,6 +111,20 @@
 //! entrée `allowed` écartée s'il ne reste aucun des deux ; `reason` gardée
 //! seulement si `inactivity`/`absence` ; `since` négatif omis ; entrée
 //! `validated` écartée si `at` est négatif), [`MAX_RETURNS`] au plus par liste.
+//! `raidRosters` (contrat 2026-12-15, rosters de raid en cours, collecteurs
+//! seulement) : écrite dès que le site envoie la clé, même sans roster (liste
+//! `rosters` vide). Chaque roster est écarté seul s'il ne colle pas à sa
+//! forme, si `name` (≤ [`MAX_RAID_NAME_BYTES`] octets) ou `raid`
+//! (≤ [`MAX_RAID_RAID_BYTES`] octets) est invalide, si `size` n'est pas
+//! positif, si `status` n'est pas `open`/`full`, ou si un des six effectifs de
+//! `roles` sort de `0..=`[`MAX_RAID_ROLE_COUNT`] ; `style` gardé seulement si
+//! `tryhard`/`chill`/`decouverte` (sinon simplement omis) ; `leader` gardé
+//! seulement si non vide et ≤ 64 octets (règles des bans, sinon omis, jamais
+//! le roster écarté). Chaque place (`day` 1 à 7, `start`/`end` au format
+//! `HH:MM`) et chaque membre (`name` : règles des bans ; `status`
+//! `titular`/`bench` ; `role` `tank`/`healer`/`dps`) invalide est filtré seul,
+//! [`MAX_RAID_SLOTS`] places et [`MAX_RAID_MEMBERS`] membres au plus par
+//! roster, [`MAX_RAID_ROSTERS`] rosters au plus.
 
 use std::fs;
 use std::io;
@@ -173,6 +195,14 @@ pub const MAX_AUDITS_SETTLED: usize = 5000;
 /// Longueur maximale de `k` (clé joueur) et `id` (identifiant de rapport
 /// d'audit) d'une entrée `audits_settled`, en octets.
 pub const MAX_AUDIT_SETTLED_FIELD_BYTES: usize = 64;
+/// Rosters de raid en cours (contrat 2026-12-15), collecteurs seulement.
+pub const MAX_RAID_ROSTERS: usize = 40;
+pub const MAX_RAID_NAME_BYTES: usize = 80;
+pub const MAX_RAID_RAID_BYTES: usize = 60;
+pub const MAX_RAID_SLOTS: usize = 14;
+pub const MAX_RAID_MEMBERS: usize = 80;
+/// Bornes de `roles.*` (pourvus et requis) d'un roster de raid.
+pub const MAX_RAID_ROLE_COUNT: i64 = 80;
 
 /// Ban tel que servi par le backend (contrat, décision 12) :
 /// `{"name","reason"?,"expiresAt"?}`.
@@ -362,6 +392,83 @@ fn lenient_returns<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Retu
     }))
 }
 
+/// Rosters de raid en cours (contrat 2026-12-15), servis aux collecteurs :
+/// le site est la source de vérité, chaque roster est gardé brut
+/// (`serde_json::Value`) et validé seul à l'écriture
+/// ([`raid_roster_value`]), car un roster mal typé ne doit pas invalider les
+/// autres ni le reste de la réponse.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaidRosters {
+    #[serde(default)]
+    pub stamp: i64,
+    #[serde(default)]
+    pub rosters: Vec<serde_json::Value>,
+}
+
+/// `raid_rosters` tolérant : un objet est gardé avec `stamp` (0 si absent ou
+/// mal typé) et `rosters` (liste brute, vide si absente ou mal typée) ;
+/// toute autre forme (nombre, chaîne, liste…) donne `None`, comme un ancien
+/// site. `null` donne `None`.
+fn lenient_raid_rosters<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<RaidRosters>, D::Error> {
+    let raw = Option::<serde_json::Value>::deserialize(d)?;
+    let Some(serde_json::Value::Object(map)) = raw else {
+        return Ok(None);
+    };
+    let stamp = map
+        .get("stamp")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let rosters = map
+        .get("rosters")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok(Some(RaidRosters { stamp, rosters }))
+}
+
+/// Forme typée d'un roster de raid, pour une analyse en un essai (contrat
+/// 2026-12-15) : un roster qui ne colle pas à cette forme est écarté seul.
+#[derive(Debug, Deserialize)]
+struct RawRaidRoster {
+    id: i64,
+    name: String,
+    raid: String,
+    size: i64,
+    #[serde(default)]
+    style: Option<String>,
+    status: String,
+    #[serde(default)]
+    leader: Option<String>,
+    #[serde(default)]
+    slots: Vec<RawRaidSlot>,
+    roles: RawRaidRoles,
+    #[serde(default)]
+    members: Vec<RawRaidMember>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRaidSlot {
+    day: i64,
+    start: String,
+    end: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRaidRoles {
+    tanks: (i64, i64),
+    healers: (i64, i64),
+    dps: (i64, i64),
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRaidMember {
+    name: String,
+    status: String,
+    role: String,
+}
+
 /// Tombola du streamer (contrat 2026-10-16).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tombola {
@@ -545,6 +652,12 @@ pub struct PushedData {
     /// toute la réponse (bans, identités bannies… restent écrits).
     #[serde(default, deserialize_with = "lenient_returns")]
     pub returns: Option<Returns>,
+    /// Rosters de raid en cours (contrat 2026-12-15) ; absent pour un membre
+    /// simple ou sur un ancien site, alors non écrit. Lu entrée par entrée
+    /// ([`lenient_raid_rosters`]) : un roster mal typé est écarté seul,
+    /// jamais toute la réponse.
+    #[serde(default, deserialize_with = "lenient_raid_rosters")]
+    pub raid_rosters: Option<RaidRosters>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1421,6 +1534,12 @@ pub fn to_addon_value(data: &PushedData) -> Result<(LuaValue, Vec<String>), Push
             returns_value(returns, &mut warnings),
         ));
     }
+    if let Some(raid_rosters) = &data.raid_rosters {
+        root.push((
+            LuaKey::Name("raidRosters".into()),
+            raid_rosters_value(raid_rosters, &mut warnings),
+        ));
+    }
     Ok((LuaValue::Table(root), warnings))
 }
 
@@ -1550,6 +1669,229 @@ fn returns_value(r: &Returns, warnings: &mut Vec<String>) -> LuaValue {
     LuaValue::Table(vec![
         (LuaKey::Name("allowed".into()), LuaValue::Table(allowed)),
         (LuaKey::Name("validated".into()), LuaValue::Table(validated)),
+    ])
+}
+
+/// `true` si `day` est un jour de semaine valide (1 lundi à 7 dimanche).
+fn is_valid_raid_day(day: i64) -> bool {
+    (1..=7).contains(&day)
+}
+
+/// `true` si `s` est au format `HH:MM` (heure 00-23, minute 00-59, heure de
+/// Paris ; fin avant début n'est pas une erreur, ça veut dire le lendemain).
+fn is_hhmm(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 5
+        && b[2] == b':'
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4].is_ascii_digit()
+        && s[0..2].parse::<u32>().is_ok_and(|h| h <= 23)
+        && s[3..5].parse::<u32>().is_ok_and(|m| m <= 59)
+}
+
+/// Table Lua d'une place de roster de raid, `None` si jour ou horaire invalide.
+fn raid_slot_value(slot: &RawRaidSlot) -> Option<LuaValue> {
+    if !is_valid_raid_day(slot.day) || !is_hhmm(&slot.start) || !is_hhmm(&slot.end) {
+        return None;
+    }
+    Some(LuaValue::Table(vec![
+        (LuaKey::Name("day".into()), LuaValue::Int(slot.day)),
+        (
+            LuaKey::Name("start".into()),
+            LuaValue::Str(slot.start.clone()),
+        ),
+        (LuaKey::Name("end".into()), LuaValue::Str(slot.end.clone())),
+    ]))
+}
+
+/// Table Lua d'un membre de roster de raid, `None` si nom, statut ou rôle
+/// invalide.
+fn raid_member_value(m: &RawRaidMember) -> Option<LuaValue> {
+    let name = clean_name(&m.name)?;
+    if !matches!(m.status.as_str(), "titular" | "bench") {
+        return None;
+    }
+    if !matches!(m.role.as_str(), "tank" | "healer" | "dps") {
+        return None;
+    }
+    Some(LuaValue::Table(vec![
+        (LuaKey::Name("name".into()), LuaValue::Str(name.to_owned())),
+        (
+            LuaKey::Name("status".into()),
+            LuaValue::Str(m.status.clone()),
+        ),
+        (LuaKey::Name("role".into()), LuaValue::Str(m.role.clone())),
+    ]))
+}
+
+/// Table Lua d'un roster de raid (contrat 2026-12-15), `None` s'il est
+/// invalide (forme, nom, raid, taille, statut ou effectifs) : écarté seul,
+/// jamais le reste de la liste. Places et membres invalides sont filtrés un
+/// par un sans invalider le roster.
+fn raid_roster_value(raw: &serde_json::Value, warnings: &mut Vec<String>) -> Option<LuaValue> {
+    let roster: RawRaidRoster = match serde_json::from_value(raw.clone()) {
+        Ok(r) => r,
+        Err(e) => {
+            warnings.push(format!("roster de raid ignoré (format invalide) : {e}"));
+            return None;
+        }
+    };
+    let Some(name) = clean_text(&roster.name, MAX_RAID_NAME_BYTES) else {
+        warnings.push(format!(
+            "roster de raid {} ignoré (nom invalide)",
+            roster.id
+        ));
+        return None;
+    };
+    let Some(raid) = clean_text(&roster.raid, MAX_RAID_RAID_BYTES) else {
+        warnings.push(format!(
+            "roster de raid {} ignoré (raid invalide)",
+            roster.id
+        ));
+        return None;
+    };
+    if roster.size < 1 {
+        warnings.push(format!(
+            "roster de raid {} ignoré (taille invalide)",
+            roster.id
+        ));
+        return None;
+    }
+    if !matches!(roster.status.as_str(), "open" | "full") {
+        warnings.push(format!(
+            "roster de raid {} ignoré (statut invalide)",
+            roster.id
+        ));
+        return None;
+    }
+    let roles = &roster.roles;
+    let counts = [
+        roles.tanks.0,
+        roles.tanks.1,
+        roles.healers.0,
+        roles.healers.1,
+        roles.dps.0,
+        roles.dps.1,
+    ];
+    if counts
+        .iter()
+        .any(|c| !(0..=MAX_RAID_ROLE_COUNT).contains(c))
+    {
+        warnings.push(format!(
+            "roster de raid {} ignoré (effectifs invalides)",
+            roster.id
+        ));
+        return None;
+    }
+
+    let mut fields = vec![
+        (LuaKey::Name("id".into()), LuaValue::Int(roster.id)),
+        (LuaKey::Name("name".into()), LuaValue::Str(name)),
+        (LuaKey::Name("raid".into()), LuaValue::Str(raid)),
+        (LuaKey::Name("size".into()), LuaValue::Int(roster.size)),
+    ];
+    if let Some(style) = roster
+        .style
+        .as_deref()
+        .filter(|s| matches!(*s, "tryhard" | "chill" | "decouverte"))
+    {
+        fields.push((
+            LuaKey::Name("style".into()),
+            LuaValue::Str(style.to_owned()),
+        ));
+    }
+    fields.push((
+        LuaKey::Name("status".into()),
+        LuaValue::Str(roster.status.clone()),
+    ));
+    if let Some(leader) = roster.leader.as_deref().and_then(clean_name) {
+        fields.push((
+            LuaKey::Name("leader".into()),
+            LuaValue::Str(leader.to_owned()),
+        ));
+    }
+
+    let mut slots = Vec::new();
+    for (idx, slot) in roster.slots.iter().enumerate() {
+        if slots.len() == MAX_RAID_SLOTS {
+            warnings.push(format!(
+                "{} place(s) du roster de raid {} au-delà de {MAX_RAID_SLOTS} ignorée(s)",
+                roster.slots.len() - idx,
+                roster.id
+            ));
+            break;
+        }
+        match raid_slot_value(slot) {
+            Some(v) => slots.push((index_key(slots.len()), v)),
+            None => warnings.push(format!(
+                "place du roster de raid {} ignorée (jour ou horaire invalide)",
+                roster.id
+            )),
+        }
+    }
+    fields.push((LuaKey::Name("slots".into()), LuaValue::Table(slots)));
+
+    fields.push((LuaKey::Name("tanks".into()), LuaValue::Int(roles.tanks.0)));
+    fields.push((
+        LuaKey::Name("tanksMax".into()),
+        LuaValue::Int(roles.tanks.1),
+    ));
+    fields.push((
+        LuaKey::Name("healers".into()),
+        LuaValue::Int(roles.healers.0),
+    ));
+    fields.push((
+        LuaKey::Name("healersMax".into()),
+        LuaValue::Int(roles.healers.1),
+    ));
+    fields.push((LuaKey::Name("dps".into()), LuaValue::Int(roles.dps.0)));
+    fields.push((LuaKey::Name("dpsMax".into()), LuaValue::Int(roles.dps.1)));
+
+    let mut members = Vec::new();
+    for (idx, member) in roster.members.iter().enumerate() {
+        if members.len() == MAX_RAID_MEMBERS {
+            warnings.push(format!(
+                "{} membre(s) du roster de raid {} au-delà de {MAX_RAID_MEMBERS} ignoré(s)",
+                roster.members.len() - idx,
+                roster.id
+            ));
+            break;
+        }
+        match raid_member_value(member) {
+            Some(v) => members.push((index_key(members.len()), v)),
+            None => warnings.push(format!(
+                "membre du roster de raid {} ignoré (valeurs invalides)",
+                roster.id
+            )),
+        }
+    }
+    fields.push((LuaKey::Name("members".into()), LuaValue::Table(members)));
+
+    Some(LuaValue::Table(fields))
+}
+
+/// Table Lua `raidRosters` (contrat 2026-12-15) : écrite dès que le site
+/// envoie la clé, même sans roster ; chaque roster validé seul,
+/// [`MAX_RAID_ROSTERS`] au plus.
+fn raid_rosters_value(r: &RaidRosters, warnings: &mut Vec<String>) -> LuaValue {
+    let mut rosters = Vec::new();
+    for (idx, raw) in r.rosters.iter().enumerate() {
+        if rosters.len() == MAX_RAID_ROSTERS {
+            warnings.push(format!(
+                "{} roster(s) de raid au-delà de {MAX_RAID_ROSTERS} ignoré(s)",
+                r.rosters.len() - idx
+            ));
+            break;
+        }
+        if let Some(v) = raid_roster_value(raw, warnings) {
+            rosters.push((index_key(rosters.len()), v));
+        }
+    }
+    LuaValue::Table(vec![
+        (LuaKey::Name("stamp".into()), LuaValue::Int(r.stamp)),
+        (LuaKey::Name("rosters".into()), LuaValue::Table(rosters)),
     ])
 }
 
@@ -3257,6 +3599,305 @@ mod tests {
         let d: PushedData =
             serde_json::from_str(r#"{"schema":1,"guild_key":"realm#home","returns":{}}"#).unwrap();
         assert_eq!(d.returns, Some(Returns::default()));
+    }
+
+    fn raid_rosters_table(d: &PushedData) -> (Option<Value>, Vec<String>) {
+        let (v, warnings) = to_addon_value(d).unwrap();
+        let src = assignment("GSF_PushedData", &v);
+        let sv = parse(src.as_bytes()).unwrap();
+        (
+            sv.get("GSF_PushedData")
+                .unwrap()
+                .get("raidRosters")
+                .cloned(),
+            warnings,
+        )
+    }
+
+    fn sample_raid_roster_json() -> serde_json::Value {
+        serde_json::json!({
+            "id": 12,
+            "name": "Onyxia du jeudi",
+            "raid": "Le repaire d'Onyxia",
+            "size": 40,
+            "style": "chill",
+            "status": "open",
+            "leader": "Dylow Freezy",
+            "slots": [{"day": 4, "start": "21:00", "end": "23:30"}],
+            "roles": {"tanks": [2, 4], "healers": [5, 10], "dps": [20, 26]},
+            "members": [{"name": "Soi Gnelle", "status": "titular", "role": "healer"}],
+        })
+    }
+
+    #[test]
+    fn raid_rosters_absent_when_the_site_does_not_send_the_key() {
+        let (r, _) = raid_rosters_table(&sample());
+        assert!(r.is_none());
+    }
+
+    #[test]
+    fn raid_rosters_written_with_an_empty_list() {
+        let mut d = sample();
+        d.raid_rosters = Some(RaidRosters {
+            stamp: 1_797_300_000,
+            rosters: vec![],
+        });
+        let (r, _) = raid_rosters_table(&d);
+        let r = r.unwrap();
+        assert_eq!(r.get("stamp"), Some(&Value::Int(1_797_300_000)));
+        assert_eq!(r.get("rosters").unwrap().as_table().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn raid_rosters_full_valid_roster_round_trips_to_lua() {
+        let mut d = sample();
+        d.raid_rosters = Some(RaidRosters {
+            stamp: 1_797_300_000,
+            rosters: vec![sample_raid_roster_json()],
+        });
+        let (r, warnings) = raid_rosters_table(&d);
+        assert!(
+            !warnings.iter().any(|w| w.contains("roster")),
+            "{warnings:?}"
+        );
+        let r = r.unwrap();
+        assert_eq!(r.get("stamp"), Some(&Value::Int(1_797_300_000)));
+        let rosters: Vec<&Value> = r.get("rosters").unwrap().array().collect();
+        assert_eq!(rosters.len(), 1);
+        let roster = rosters[0];
+        assert_eq!(roster.get("id"), Some(&Value::Int(12)));
+        assert_eq!(
+            roster.get("name").and_then(Value::as_str),
+            Some("Onyxia du jeudi")
+        );
+        assert_eq!(
+            roster.get("raid").and_then(Value::as_str),
+            Some("Le repaire d'Onyxia")
+        );
+        assert_eq!(roster.get("size"), Some(&Value::Int(40)));
+        assert_eq!(roster.get("style").and_then(Value::as_str), Some("chill"));
+        assert_eq!(roster.get("status").and_then(Value::as_str), Some("open"));
+        assert_eq!(
+            roster.get("leader").and_then(Value::as_str),
+            Some("Dylow Freezy")
+        );
+        let slots: Vec<&Value> = roster.get("slots").unwrap().array().collect();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].get("day"), Some(&Value::Int(4)));
+        assert_eq!(slots[0].get("start").and_then(Value::as_str), Some("21:00"));
+        assert_eq!(slots[0].get("end").and_then(Value::as_str), Some("23:30"));
+        assert_eq!(roster.get("tanks"), Some(&Value::Int(2)));
+        assert_eq!(roster.get("tanksMax"), Some(&Value::Int(4)));
+        assert_eq!(roster.get("healers"), Some(&Value::Int(5)));
+        assert_eq!(roster.get("healersMax"), Some(&Value::Int(10)));
+        assert_eq!(roster.get("dps"), Some(&Value::Int(20)));
+        assert_eq!(roster.get("dpsMax"), Some(&Value::Int(26)));
+        let members: Vec<&Value> = roster.get("members").unwrap().array().collect();
+        assert_eq!(members.len(), 1);
+        assert_eq!(
+            members[0].get("name").and_then(Value::as_str),
+            Some("Soi Gnelle")
+        );
+        assert_eq!(
+            members[0].get("status").and_then(Value::as_str),
+            Some("titular")
+        );
+        assert_eq!(
+            members[0].get("role").and_then(Value::as_str),
+            Some("healer")
+        );
+    }
+
+    #[test]
+    fn raid_rosters_invalid_rosters_slots_and_members_are_filtered_alone() {
+        let mut d = sample();
+        let mut good = sample_raid_roster_json();
+        good["slots"] = serde_json::json!([
+            {"day": 4, "start": "21:00", "end": "23:30"},
+            {"day": 8, "start": "21:00", "end": "23:30"}, // jour invalide
+            {"day": 4, "start": "25:99", "end": "23:30"}, // heure invalide
+        ]);
+        good["members"] = serde_json::json!([
+            {"name": "Soi Gnelle", "status": "titular", "role": "healer"},
+            {"name": "bad|name", "status": "titular", "role": "healer"}, // nom invalide
+            {"name": "Autre", "status": "dissolved", "role": "healer"}, // statut invalide
+            {"name": "Autre2", "status": "bench", "role": "cac"}, // rôle invalide
+        ]);
+        let not_an_object = serde_json::json!("pas un roster");
+        let mut missing_field = sample_raid_roster_json();
+        missing_field["id"] = serde_json::json!(13);
+        missing_field.as_object_mut().unwrap().remove("roles");
+        let mut bad_name = sample_raid_roster_json();
+        bad_name["id"] = serde_json::json!(14);
+        bad_name["name"] = serde_json::json!("");
+        let mut bad_raid = sample_raid_roster_json();
+        bad_raid["id"] = serde_json::json!(15);
+        bad_raid["raid"] = serde_json::json!("x".repeat(MAX_RAID_RAID_BYTES + 1));
+        let mut bad_size = sample_raid_roster_json();
+        bad_size["id"] = serde_json::json!(16);
+        bad_size["size"] = serde_json::json!(0);
+        let mut bad_status = sample_raid_roster_json();
+        bad_status["id"] = serde_json::json!(17);
+        bad_status["status"] = serde_json::json!("dissolved");
+        let mut bad_style = sample_raid_roster_json();
+        bad_style["id"] = serde_json::json!(18);
+        bad_style["style"] = serde_json::json!("sweaty");
+        let mut bad_leader = sample_raid_roster_json();
+        bad_leader["id"] = serde_json::json!(19);
+        bad_leader["leader"] = serde_json::json!("x".repeat(MAX_NAME_BYTES + 1));
+        let mut bad_roles = sample_raid_roster_json();
+        bad_roles["id"] = serde_json::json!(20);
+        bad_roles["roles"] =
+            serde_json::json!({"tanks": [0, 81], "healers": [5, 10], "dps": [20, 26]});
+
+        d.raid_rosters = Some(RaidRosters {
+            stamp: 1,
+            rosters: vec![
+                good,
+                not_an_object,
+                missing_field,
+                bad_name,
+                bad_raid,
+                bad_size,
+                bad_status,
+                bad_style.clone(),
+                bad_leader.clone(),
+                bad_roles,
+            ],
+        });
+        let (r, warnings) = raid_rosters_table(&d);
+        let r = r.unwrap();
+        let rosters: Vec<&Value> = r.get("rosters").unwrap().array().collect();
+        // Seuls `good`, `bad_style` (style simplement omis) et `bad_leader`
+        // (leader simplement omis) restent.
+        assert_eq!(rosters.len(), 3, "{warnings:?}");
+        let roster = rosters[0];
+        let slots: Vec<&Value> = roster.get("slots").unwrap().array().collect();
+        assert_eq!(slots.len(), 1, "jour et heure invalides filtrés seuls");
+        let members: Vec<&Value> = roster.get("members").unwrap().array().collect();
+        assert_eq!(
+            members.len(),
+            1,
+            "nom, statut et rôle invalides filtrés seuls"
+        );
+        assert!(rosters[1].get("style").is_none(), "style invalide omis");
+        assert!(rosters[2].get("leader").is_none(), "leader invalide omis");
+        assert!(
+            warnings.iter().any(|w| w.contains("format invalide")),
+            "{warnings:?}"
+        );
+        assert!(warnings.iter().any(|w| w.contains("nom invalide")));
+        assert!(warnings.iter().any(|w| w.contains("raid invalide")));
+        assert!(warnings.iter().any(|w| w.contains("taille invalide")));
+        assert!(warnings.iter().any(|w| w.contains("statut invalide")));
+        assert!(warnings.iter().any(|w| w.contains("effectifs invalides")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("jour ou horaire invalide")));
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("membre") && w.contains("valeurs invalides")));
+    }
+
+    #[test]
+    fn raid_rosters_are_capped() {
+        let mut d = sample();
+        let mut rosters = Vec::new();
+        for i in 0..(MAX_RAID_ROSTERS + 3) {
+            let mut roster = sample_raid_roster_json();
+            roster["id"] = serde_json::json!(i as i64);
+            rosters.push(roster);
+        }
+        let mut many_slots = sample_raid_roster_json();
+        many_slots["id"] = serde_json::json!(9000);
+        many_slots["slots"] = serde_json::json!((0..(MAX_RAID_SLOTS + 3))
+            .map(|i| serde_json::json!({"day": 1, "start": "20:00", "end": "22:00", "n": i}))
+            .collect::<Vec<_>>());
+        let mut many_members = sample_raid_roster_json();
+        many_members["id"] = serde_json::json!(9001);
+        many_members["members"] = serde_json::json!((0..(MAX_RAID_MEMBERS + 3))
+            .map(|i| serde_json::json!({"name": format!("Joueur{i}"), "status": "bench", "role": "dps"}))
+            .collect::<Vec<_>>());
+        rosters.push(many_slots);
+        rosters.push(many_members);
+        d.raid_rosters = Some(RaidRosters { stamp: 1, rosters });
+        let (r, warnings) = raid_rosters_table(&d);
+        let r = r.unwrap();
+        assert_eq!(
+            r.get("rosters").unwrap().as_table().unwrap().len(),
+            MAX_RAID_ROSTERS
+        );
+        assert!(warnings
+            .iter()
+            .any(|w| w.contains("roster(s) de raid au-delà")));
+        // Les rosters de places/membres en trop sont au-delà du plafond de
+        // rosters : on les teste seuls, sans plafond de rosters.
+        let mut d2 = sample();
+        d2.raid_rosters = Some(RaidRosters {
+            stamp: 1,
+            rosters: vec![
+                {
+                    let mut r = sample_raid_roster_json();
+                    r["slots"] = serde_json::json!((0..(MAX_RAID_SLOTS + 3))
+                        .map(|_| serde_json::json!({"day": 1, "start": "20:00", "end": "22:00"}))
+                        .collect::<Vec<_>>());
+                    r
+                },
+                {
+                    let mut r = sample_raid_roster_json();
+                    r["id"] = serde_json::json!(13);
+                    r["members"] = serde_json::json!((0..(MAX_RAID_MEMBERS + 3))
+                        .map(|i| serde_json::json!(
+                            {"name": format!("Joueur{i}"), "status": "bench", "role": "dps"}
+                        ))
+                        .collect::<Vec<_>>());
+                    r
+                },
+            ],
+        });
+        let (r, warnings) = raid_rosters_table(&d2);
+        let r = r.unwrap();
+        let rosters: Vec<&Value> = r.get("rosters").unwrap().array().collect();
+        assert_eq!(rosters.len(), 2);
+        assert_eq!(
+            rosters[0].get("slots").unwrap().array().count(),
+            MAX_RAID_SLOTS
+        );
+        assert_eq!(
+            rosters[1].get("members").unwrap().array().count(),
+            MAX_RAID_MEMBERS
+        );
+        assert!(warnings.iter().any(|w| w.contains("place(s) du roster")));
+        assert!(warnings.iter().any(|w| w.contains("membre(s) du roster")));
+    }
+
+    #[test]
+    fn raid_rosters_tolerate_a_malformed_response_and_end_key_is_bracketed() {
+        // Mauvaise forme : `None`, jamais une erreur de tout le fichier.
+        for bad in [r#""x""#, "12", "[]", "null"] {
+            let json = format!(r#"{{"schema":1,"guild_key":"realm#home","raid_rosters":{bad}}}"#);
+            let d: PushedData = serde_json::from_str(&json).unwrap();
+            assert!(d.raid_rosters.is_none(), "{bad}");
+        }
+        // `stamp`/`rosters` mal typés dans un objet par ailleurs valide :
+        // tolérés comme absents, jamais une erreur.
+        let d: PushedData = serde_json::from_str(
+            r#"{"schema":1,"guild_key":"realm#home","raid_rosters":{"stamp":"x","rosters":"y"}}"#,
+        )
+        .unwrap();
+        let rr = d.raid_rosters.unwrap();
+        assert_eq!(rr.stamp, 0);
+        assert!(rr.rosters.is_empty());
+
+        // `end` est un mot réservé Lua : la clé doit être entre crochets.
+        let mut d2 = sample();
+        d2.raid_rosters = Some(RaidRosters {
+            stamp: 1,
+            rosters: vec![sample_raid_roster_json()],
+        });
+        let (v, _) = to_addon_value(&d2).unwrap();
+        let src = assignment("GSF_PushedData", &v);
+        assert!(src.contains("[\"end\"] = \"23:30\""), "{src}");
     }
 
     #[test]
